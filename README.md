@@ -1,88 +1,98 @@
-# Trabajo final · Corte 3 · Sistemas Operativos 103027
+# Proyecto Final Sistemas Operativos - Corte 3
 
-Código base. **No hay que programar nada**: hay que desplegarlo y conectarlo.
-El enunciado completo está en el documento del trabajo final.
+Despliegue de una aplicación web en dos nubes: **frontend en AWS (EC2 + Nginx)** y **backend + PostgreSQL en Azure (Docker Compose)**, integrados por HTTPS.
 
-```
-frontend/          Parte 1 · AWS EC2 con Nginx (sin Docker)
-  index.html       página que muestra la tabla
-  config.js        ← aquí va la URL de tu API
-backend/           Parte 2 · Azure con Docker
-  app.py           API en Flask con 2 endpoints
-  requirements.txt dependencias
-  .env.example     variables que necesita (cópialo a .env)
-db/
-  init.sql         crea la tabla y carga los datos
-```
+**Integrantes:** Jose Manuel Castro Méndez y Alejandro Arroyave Grisales
+**Docente:** Cristian David Gutiérrez Bedoya
 
-Endpoints de la API:
-
-| Ruta | Responde |
+## URLs
+| Componente | URL |
 |---|---|
-| `GET /api/salud` | `{"estado": "ok"}` si la base de datos contesta |
-| `GET /api/sistemas` | la lista de sistemas operativos guardada en la base de datos |
+| Frontend (AWS EC2) | https://alejo.scaleautomatization.tech |
+| API (Azure VM) | https://api-alejo.scaleautomatization.tech/api/sistemas |
+| Imagen Docker Hub | https://hub.docker.com/r/jose0612/so-backend (etiqueta `1.0`) |
 
-Lo que te toca escribir a ti: el `Dockerfile` del backend, el `compose.yaml` de Azure
-y la configuración de Nginx de cada servidor.
+## Arquitectura
+```
+Navegador --HTTPS--> Nginx (EC2, AWS)        sirve /var/www/alejo
+Navegador --HTTPS--> Nginx (VM, Azure) --> backend:8000 (Docker) --> db (Docker, sin puertos públicos)
+```
+- El navegador descarga la página desde AWS y luego pide los datos directamente a la API en Azure.
+- La API acepta solo el origen del frontend (CORS, variable `ORIGEN_PERMITIDO`).
+- La base de datos no publica ningún puerto; solo el backend llega a ella por la red interna de Compose.
 
-## Cómo levantarlo en local
+## Estructura del repositorio
+```
+backend/      app.py, requirements.txt, Dockerfile, .env.example
+frontend/     index.html y config.js (URL de la API)
+db/           init.sql (se ejecuta al crear el volumen)
+nginx/        alejo.conf (EC2) y api-alejo.conf (Azure)
+compose.yaml  servicios db y backend
+```
 
-Sirve para probar que todo funciona antes de desplegar. Necesitas **Docker** y **Python 3.10+**.
-Abre tres terminales, todas en la raíz del proyecto.
+## Despliegue del backend (Azure VM, Ubuntu 24.04)
+1. Instalar Docker y clonar el repositorio:
+   ```bash
+   curl -fsSL https://get.docker.com | sudo sh
+   sudo usermod -aG docker $USER   # cerrar sesión y volver a entrar
+   git clone https://github.com/jose-0612/so_finalProyect.git
+   cd so_finalProyect
+   ```
+2. Construir y publicar la imagen:
+   ```bash
+   docker login
+   docker build -t jose0612/so-backend:1.0 backend/
+   docker push jose0612/so-backend:1.0
+   ```
+3. Crear el archivo `.env` en la raíz (nunca se sube a GitHub; usar `backend/.env.example` como guía):
+   ```
+   POSTGRES_USER=so
+   POSTGRES_PASSWORD=<clave>
+   POSTGRES_DB=so
+   DATABASE_URL=postgresql://so:<clave>@db:5432/so
+   ORIGEN_PERMITIDO=https://alejo.scaleautomatization.tech
+   ```
+4. Levantar los servicios y probar:
+   ```bash
+   docker compose up -d
+   docker compose ps
+   curl http://127.0.0.1:8000/api/sistemas
+   ```
+5. Nginx como proxy inverso con HTTPS:
+   ```bash
+   sudo apt install -y nginx certbot python3-certbot-nginx
+   sudo cp nginx/api-alejo.conf /etc/nginx/sites-available/api-alejo
+   sudo ln -s /etc/nginx/sites-available/api-alejo /etc/nginx/sites-enabled/
+   sudo rm /etc/nginx/sites-enabled/default
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d api-alejo.scaleautomatization.tech
+   ```
+   Puertos abiertos en el grupo de seguridad de Azure: 22, 80 y 443.
 
-**1. Base de datos (terminal 1)**
-
+## Despliegue del frontend (AWS EC2, Ubuntu)
 ```bash
-docker run --rm --name so-db -p 5432:5432 \
-  -e POSTGRES_USER=so -e POSTGRES_PASSWORD=so -e POSTGRES_DB=so \
-  -v "$PWD/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro" \
-  postgres:16
+sudo apt update && sudo apt install -y nginx git certbot python3-certbot-nginx
+git clone https://github.com/jose-0612/so_finalProyect.git
+cd so_finalProyect
+# frontend/config.js debe tener: https://api-alejo.scaleautomatization.tech
+sudo mkdir -p /var/www/alejo
+sudo cp -r frontend/* /var/www/alejo/
+sudo cp nginx/alejo.conf /etc/nginx/sites-available/alejo
+sudo ln -s /etc/nginx/sites-available/alejo /etc/nginx/sites-enabled/
+sudo rm /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d alejo.scaleautomatization.tech
 ```
+Puertos abiertos en el Security Group de AWS: 22, 80 y 443.
 
-`init.sql` crea la tabla y carga los datos al arrancar. Como el contenedor no usa volumen,
-cada vez que lo reinicias empieza desde cero.
+## Variables de entorno
+| Variable | Uso |
+|---|---|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Credenciales de PostgreSQL (servicio `db`) |
+| `DATABASE_URL` | Cadena de conexión del backend; el host es el nombre del servicio (`db`) |
+| `ORIGEN_PERMITIDO` | URL exacta del frontend (sin `/` final) autorizada por CORS |
 
-**2. Backend (terminal 2)**
-
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-
-export DATABASE_URL=postgresql://so:so@localhost:5432/so
-export ORIGEN_PERMITIDO=http://localhost:8080
-flask --app app run --port 8000
-```
-
-Comprueba que responde:
-
-```bash
-curl http://localhost:8000/api/salud      # {"estado":"ok"}
-curl http://localhost:8000/api/sistemas   # lista de sistemas operativos
-```
-
-> Flask no lee el archivo `.env` por sí solo, por eso en local se usan `export`.
-
-**3. Frontend (terminal 3)**
-
-Cambia temporalmente `frontend/config.js` para que apunte a tu API local:
-
-```js
-const API_URL = "http://localhost:8000";
-```
-
-Y sírvelo:
-
-```bash
-cd frontend
-python3 -m http.server 8080
-```
-
-Abre <http://localhost:8080>: debe aparecer la tabla. Si sale vacía, abre la consola del
-navegador (F12). Un error de CORS significa que `ORIGEN_PERMITIDO` no coincide exactamente
-con `http://localhost:8080`.
-
-> Antes de desplegar, vuelve a poner en `config.js` la URL pública de tu backend en Azure.
-
-**Para apagar todo:** `Ctrl+C` en cada terminal. El contenedor de Postgres se borra solo (`--rm`).
+## Notas
+- `init.sql` solo se ejecuta cuando el volumen de la base de datos está vacío. Para reiniciarlo: `docker compose down -v`.
+- Si se cambia el `.env`, recrear el backend: `docker compose up -d --force-recreate backend`.
+- Los certificados de Let's Encrypt se renuevan automáticamente con certbot.
